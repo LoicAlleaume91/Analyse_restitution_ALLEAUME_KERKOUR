@@ -1,6 +1,6 @@
 ---
 title: "Préparation des textes pour l’analyse des thèmes"
-author: "Loïc ALLEAUME et Dina KERKOUR"
+author: "Loïc ALLEAUME et Dina Kerkour"
 output:
   pdf_document:
     toc: true
@@ -610,20 +610,38 @@ stopifnot(nrow(donnees_themes) == nrow(donnees),
 # Liste fermée : aucune colonne intermédiaire ne peut être exportée par accident.
 colonnes_utiles <- c("reviewer_id", "store_address", "latitude.", "longitude",
                      "review_time", "rating", "rating_num", "sentiment", "group_id")
-donnees_sortie <- donnees %>% select(any_of(colonnes_utiles)) %>% mutate(
-  langue = donnees_themes$langue_retenue,
-  review_english = donnees_themes$review_english,
-  traduit = donnees_themes$traduit,
-  review_theme = donnees_themes$review_theme,
-  texte_exploitable = donnees_themes$texte_exploitable
-) %>% filter(texte_exploitable) %>% select(-texte_exploitable)
-stopifnot(nrow(donnees_sortie) == sum(donnees_themes$texte_exploitable),
-          identical(donnees_sortie$reviewer_id, donnees$reviewer_id[donnees_themes$texte_exploitable]),
-          !any(str_detect(coalesce(donnees_sortie$review_english, ""), fixed("\uFFFD"))),
-          !any(str_detect(coalesce(donnees_sortie$review_theme, ""), fixed("\uFFFD"))))
+# Conservation des variables initiales et ajout des nouvelles variables
+donnees_sortie <- donnees %>%
+  mutate(
+    langue = donnees_themes$langue_retenue,
+    review_english = donnees_themes$review_english,
+    traduit = donnees_themes$traduit,
+    review_theme = donnees_themes$review_theme,
+    texte_exploitable = donnees_themes$texte_exploitable
+  ) %>%
+  filter(texte_exploitable) %>%
+  select(-texte_exploitable)
+
+# Vérification de la cohérence des données finales
+stopifnot(
+  nrow(donnees_sortie) == sum(donnees_themes$texte_exploitable),
+  identical(donnees_sortie$reviewer_id,
+            donnees$reviewer_id[donnees_themes$texte_exploitable]),
+  all(names(donnees) %in% names(donnees_sortie)),
+  !any(str_detect(coalesce(donnees_sortie$review_english, ""), fixed("\uFFFD"))),
+  !any(str_detect(coalesce(donnees_sortie$review_theme, ""), fixed("\uFFFD")))
+)
+
+# Exportation du jeu de données
 chemin_sortie <- file.path(dirname(chemin), "McDonald_s_Reviews_themes.csv")
-write.csv(donnees_sortie, chemin_sortie, row.names = FALSE, na = "", fileEncoding = "UTF-8")
+
+write.csv(donnees_sortie, chemin_sortie,
+          row.names = FALSE, na = "", fileEncoding = "UTF-8")
+
+# Bilan de l'exportation
 cat("Fichier exporté :", normalizePath(chemin_sortie), "\n")
-cat("Dimensions :", nrow(donnees_sortie), "lignes et", ncol(donnees_sortie), "colonnes\n")
+cat("Dimensions :", nrow(donnees_sortie), "lignes et",
+    ncol(donnees_sortie), "colonnes\n")
+
 invisible(names(donnees_sortie))
 ```
