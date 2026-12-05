@@ -1,6 +1,6 @@
 ---
 title: "Préparation des textes pour l’analyse des thèmes"
-author: "Loïc ALLEAUME et Dina Kerkour"
+author: "Loïc ALLEAUME et Dina KERKOUR"
 output:
   pdf_document:
     toc: true
