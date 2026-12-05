@@ -1,0 +1,301 @@
+---
+title: "Identification et interprétation des thèmes des avis clients McDonald's"
+author: "Loïc ALLEAUME et Dina KERKOUR"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    number_sections: true
+    toc: false
+geometry: margin=2cm
+fontsize: 10pt
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
+                      fig.width = 7, fig.height = 2.8, out.width = '95%', comment = NA)
+```
+
+# Objectifs et importation
+
+Nous exploitons les résultats du premier LDA à sept thèmes sans modifier ni réentraîner le modèle. Nous cherchons à identifier les sujets abordés, à examiner la pertinence des affectations et à rapprocher les thèmes des évaluations des clients. Les analyses sont descriptives et ne constituent pas une validation indépendante du modèle. Les interprétations ci-dessous correspondent au corpus et au modèle à sept thèmes du 28 novembre 2026 ; elles devront être actualisées si les données changent.
+
+```{r importation, warning=FALSE}
+library(dplyr)
+library(ggplot2)
+
+chemin <- "../src/data/McDonald_s_Reviews_LDA.csv"
+if (!file.exists(chemin)) chemin <- "McDonald_s_Reviews_LDA.csv"
+if (!file.exists(chemin)) stop("Fichier LDA introuvable.")
+donnees <- read.csv(chemin, check.names = FALSE,
+                    fileEncoding = "UTF-8", na.strings = "",
+                    stringsAsFactors = FALSE)
+
+# Nous associons les noms aux identifiants, et non à leur position.
+noms <- c(food_fast_service = "Qualité et rapidité du service",
+          order_get_wrong = "Gestion des commandes",
+          fry_order_coffee = "Produits et menu",
+          clean_staff_friendly = "Propreté et accueil",
+          food_place_go = "Expérience en restaurant",
+          drive_wait_thru = "Drive, attente et horaires",
+          manager_rude_employee = "Personnel et management")
+colonnes <- paste0("theme_", names(noms))
+stopifnot(all(c(colonnes, "theme_dominant", "reviewer_id",
+                "review_theme", "review_english", "sentiment",
+                "rating_num", "store_address") %in% names(donnees)),
+          !anyNA(donnees$reviewer_id),
+          !anyDuplicated(donnees$reviewer_id),
+          setequal(setdiff(grep("^theme_", names(donnees), value = TRUE),
+                           "theme_dominant"), colonnes))
+
+```
+
+```{r controles}
+# Les avis généraux et non modélisables n'ont pas de distribution LDA.
+P <- as.matrix(donnees[, colonnes])
+colnames(P) <- names(noms)
+modelise <- complete.cases(P)
+stopifnot(all(rowSums(is.na(P)) %in% c(0, length(noms))),
+          any(modelise), all(is.finite(P[modelise, ])),
+          all(P[modelise, ] >= 0),
+          all(abs(rowSums(P[modelise, ]) - 1) < 1e-5))
+identifie <- donnees$theme_dominant %in% names(noms)
+stopifnot(all(donnees$theme_dominant %in%
+                c(names(noms), "general", "theme_incertain", NA)),
+          all(modelise == (identifie |
+                  donnees$theme_dominant %in% "theme_incertain")))
+stopifnot(all(abs(P[cbind(which(identifie),
+                   match(donnees$theme_dominant[identifie], names(noms)))] -
+                   apply(P[identifie, , drop = FALSE], 1, max)) < 1e-5))
+
+# Nous conservons les colonnes d'origine et ajoutons des variables d'analyse.
+donnees$Theme <- unname(noms[donnees$theme_dominant])
+donnees$Theme[donnees$theme_dominant %in% "general"] <- "Général"
+donnees$Theme[donnees$theme_dominant %in% "theme_incertain"] <- "Incertain"
+donnees$Theme[is.na(donnees$theme_dominant)] <- "Non classé"
+donnees$Maximum <- NA_real_
+donnees$Maximum[modelise] <- apply(P[modelise, , drop = FALSE], 1, max)
+donnees$Marge <- NA_real_
+donnees$Marge[modelise] <- apply(P[modelise, , drop = FALSE], 1,
+  function(x) { s <- sort(x, decreasing = TRUE); s[1] - s[2] })
+
+
+# Style commun : titres centrés et graphiques lisibles dans le PDF.
+style <- theme_minimal(base_size = 10) +
+  theme(plot.title = element_text(hjust = 0.5),
+        legend.position = "bottom")
+```
+
+Notre jeu de données contient 33 212 avis et 29 variables. Parmi ces avis, 26 808 disposent d'une distribution thématique issue du LDA, dont 24 512 pour lesquels un thème dominant a pu être identifié et 2 296 pour lesquels l'affectation est considérée comme incertaine. Les 6 404 autres avis correspondent à des appréciations générales ou à des textes n'ayant pas pu être modélisés.
+
+# Identification des thèmes
+
+Les noms sont des interprétations humaines provisoires des regroupements découverts. Les trois mots présents dans chaque identifiant proviennent du modèle. Le CSV ne contient pas la distribution complète des mots par thème : nous ne pouvons donc pas reconstruire les probabilités mot-thème exactes. Nous examinons à la place le vocabulaire observé dans les avis affectés et des exemples de textes.
+
+```{r vocabulaire}
+# Fréquence documentaire : un mot compte au plus une fois par avis.
+# Nous retirons quelques appréciations génériques pour faciliter la lecture.
+# Ce calcul descriptif ne modifie pas les textes ni les résultats LDA.
+exclus <- c("good", "great", "bad", "excellent", "terrible", "nice",
+            "awesome", "amazing", "neutral", "mcdonald", "mcdonalds",
+            "mcdonald's", "get", "go", "make", "like", "really", "very")
+frequences <- lapply(names(noms), function(id) {
+  textes <- donnees$review_theme[donnees$theme_dominant %in% id]
+  mots <- strsplit(tolower(textes[!is.na(textes)]), "[[:space:]]+")
+  mots <- lapply(mots, function(x) unique(x[nchar(x) > 1 & !x %in% exclus]))
+  f <- head(sort(table(unlist(mots)), decreasing = TRUE), 6)
+  data.frame(Theme = unname(noms[id]),
+             Mots = paste(names(f), collapse = ", "))
+})
+print(bind_rows(frequences), row.names = FALSE)
+```
+
+```{r exemples, results="hide"}
+# Un exemple fortement associé et un exemple proche de la médiane
+# par thème : les seuls cas extrêmes donneraient une vision trop favorable.
+for (id in names(noms)) {
+  i <- which(donnees$theme_dominant %in% id &
+               !is.na(donnees$review_english))
+  i <- i[order(P[i, id], decreasing = TRUE)]
+  i <- i[!duplicated(donnees$review_english[i])]
+  if (!length(i)) next
+  j <- unique(c(i[1], i[which.min(abs(P[i, id] - median(P[i, id])))]))
+  cat("\n", noms[id], "\n", sep = "")
+  for (a in j) {
+    cat(round(100 * P[a, id], 1), "% :\n")
+    cat(paste(strwrap(substr(donnees$review_english[a], 1, 200),
+                      width = 80), collapse = "\n"), "\n")
+  }
+}
+```
+
+À partir des mots les plus fréquents, nous pouvons identifier plusieurs sujets distincts. Par exemple, les mots « drive », « wait » et « minute » caractérisent les avis liés au drive et à l'attente, tandis que les mots « manager », « employee » et « rude » sont davantage associés aux avis concernant le personnel. Nous retrouvons également les mots « fast » et « slow » au sein d'un même thème, ce qui correspond à notre volonté de distinguer les sujets abordés des sentiments exprimés.
+
+Nous constatons cependant que certains mots, notamment « food », « order » et « service », apparaissent dans plusieurs thèmes. Cela peut s'expliquer par la proximité de certains sujets, comme la qualité des produits et celle du service. Le thème « Expérience en restaurant » reste également assez général. Les noms retenus constituent donc une première interprétation des regroupements obtenus et pourront être affinés lors de nos prochaines modélisations.
+
+# Répartition et importance des thèmes
+
+Nous distinguons les affectations dominantes sur l'ensemble du corpus de l'importance moyenne des thèmes parmi les seuls avis modélisés. La seconde mesure conserve les sujets secondaires, y compris dans les avis incertains.
+
+```{r repartition}
+repartition <- donnees %>% count(Theme, name = "Effectif") %>%
+  mutate(Pourcentage = 100 * Effectif / nrow(donnees))
+ggplot(repartition, aes(reorder(Theme, Effectif), Pourcentage)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = sprintf("%.1f %%", Pourcentage)), hjust = -0.1,
+            size = 3) + coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, .18))) +
+  labs(title = "Répartition des affectations", x = NULL, y = "Avis (%)") + style
+```
+
+```{r importance, fig.show="hide"}
+importance <- data.frame(Theme = unname(noms),
+                         Part = 100 * colMeans(P[modelise, , drop = FALSE]))
+ggplot(importance, aes(reorder(Theme, Part), Part)) +
+  geom_col(fill = "steelblue") + coord_flip() +
+  labs(title = "Poids moyen des thèmes parmi les avis modélisés",
+       x = NULL, y = "Poids moyen (%)") + style
+```
+
+Nous observons que 18,7 % des commentaires sont considérés comme généraux. Parmi les sept thèmes, la gestion des commandes est le sujet le plus fréquemment identifié, avec 4 776 avis, soit 14,4 % de l'ensemble du corpus. À l'inverse, le drive, l'attente et les horaires représentent 8,6 % des avis. Les autres thèmes présentent des proportions relativement proches, comprises entre 8,9 % et 11,5 %.
+
+Lorsque nous prenons en compte l'ensemble des proportions thématiques des avis modélisés, et non uniquement leur thème dominant, nous retrouvons le même ordre. La gestion des commandes représente ainsi un poids moyen de 17,8 %, contre 11,8 % pour le drive, l'attente et les horaires. Nous conservons le calcul de cette seconde mesure sans afficher un deuxième graphique redondant.
+
+Il faut également distinguer les sept thèmes identifiés par notre modèle des catégories « Général », « Incertain » et « Non classé ». Ces dernières ne correspondent pas à des thèmes découverts par LDA, mais à des statuts que nous avons définis afin de ne pas imposer une affectation thématique à l'ensemble des commentaires.
+
+# Probabilités et affectations incertaines
+
+Une proportion dominante élevée signifie que le modèle concentre sa distribution sur un thème, et non que l'affectation est nécessairement correcte. Nous reprenons les seuils du modèle initial (maximum inférieur à 0,35 ou marge inférieure à 0,05).
+
+```{r probabilites}
+ggplot(donnees[modelise, ], aes(reorder(Theme, Maximum, median), Maximum)) +
+  geom_boxplot(fill = "steelblue", outlier.size = .4) + coord_flip() +
+  labs(title = "Distribution des proportions dominantes",
+       x = NULL, y = "Proportion maximale") + style
+
+incertain <- donnees$theme_dominant %in% "theme_incertain"
+faible <- donnees$Maximum < .35
+proche <- donnees$Marge < .05
+print(c(Incertain = sum(incertain),
+        Maximum_faible = sum(incertain & faible, na.rm = TRUE),
+        Marge_faible = sum(incertain & proche, na.rm = TRUE),
+        Deux_criteres = sum(incertain & faible & proche, na.rm = TRUE)))
+```
+
+```{r exemples-incertains, results="hide"}
+# Les deux critères peuvent concerner le même avis.
+set.seed(123)
+i <- which(incertain & !is.na(donnees$review_english))
+if (length(i)) {
+  j <- i[sample.int(length(i), min(4, length(i)))]
+  for (a in j) cat(paste(strwrap(substr(donnees$review_english[a], 1, 180),
+                                 width = 80), collapse = "\n"), "\n\n")
+}
+```
+
+Nous constatons que le thème « Qualité et rapidité du service » présente la proportion dominante médiane la plus élevée. À l'inverse, parmi les sept thèmes identifiés, la gestion des commandes présente la médiane la plus faible. Les avis associés à ce dernier thème semblent donc présenter des distributions thématiques moins concentrées. Cela ne signifie cependant pas que les affectations réalisées sont moins pertinentes, certains commentaires pouvant aborder plusieurs sujets simultanément.
+
+Sur les 2 296 avis considérés comme incertains, 2 095 présentent un écart inférieur à 5 points entre leurs deux principaux thèmes et 514 une proportion maximale inférieure à 35 %. Ces deux critères concernent simultanément 354 avis. L'incertitude provient donc principalement de la difficulté à départager plusieurs thèmes. Par exemple, un commentaire évoque à la fois une attente de plus d'une demi-heure au drive et une machine à glace en panne. Dans ce cas, l'absence de thème dominant clairement identifié n'est pas nécessairement un défaut du modèle.
+
+# Croisement avec les sentiments et les notes
+
+Les sentiments disponibles proviennent des notes : ils ne constituent pas des prédictions indépendantes. Les deux analyses sont complémentaires pour la présentation, mais ne représentent pas deux validations distinctes. Les résultats portent ici sur les affectations thématiques identifiées, sans les avis généraux ou incertains.
+
+```{r sentiments}
+avis <- donnees[identifie, ]
+repartition_sentiment <- avis %>% filter(!is.na(sentiment)) %>%
+  count(Theme, sentiment) %>% group_by(Theme) %>%
+  mutate(Part = 100 * n / sum(n)) %>% ungroup()
+repartition_sentiment$sentiment <- factor(repartition_sentiment$sentiment,
+                                          levels = c("négatif", "neutre", "positif"))
+ggplot(repartition_sentiment, aes(Theme, Part, fill = sentiment)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("négatif" = "indianred", "neutre" = "grey75",
+                               "positif" = "steelblue")) +
+  labs(title = "Répartition des sentiments selon le thème",
+       x = NULL, y = "Avis (%)", fill = "Sentiment") + style
+```
+
+```{r notes, fig.show="hide"}
+notes <- avis %>% filter(rating_num %in% 1:5) %>% group_by(Theme) %>%
+  summarise(Effectif = n(), Moyenne = round(mean(rating_num), 2),
+            Mediane = median(rating_num), .groups = "drop")
+print(as.data.frame(notes), row.names = FALSE)
+ggplot(avis %>% filter(rating_num %in% 1:5),
+       aes(Theme, fill = factor(rating_num))) +
+  geom_bar(position = "fill") + coord_flip() +
+  scale_y_continuous(labels = function(x) paste0(100*x, "%")) +
+  scale_fill_brewer(palette = "RdYlBu") +
+  labs(title = "Distribution des notes selon le thème", x = NULL,
+       y = "Proportion", fill = "Étoiles") + style
+```
+
+Nous constatons que les avis concernant le drive, l'attente et les horaires, la gestion des commandes et le personnel sont majoritairement négatifs, avec respectivement 64,5 %, 61,5 % et 60,6 % d'avis négatifs. À l'inverse, 69,1 % des avis portant sur la qualité et la rapidité du service sont positifs. Le thème « Produits et menu » présente une répartition plus partagée, avec 47,6 % d'avis négatifs et 38,9 % d'avis positifs.
+
+Nous retrouvons également ces différences lorsque nous comparons les notes médianes. En effet, au moins la moitié des avis associés au personnel ainsi qu'au drive, à l'attente et aux horaires présentent une note d'une étoile. À l'inverse, les thèmes associés à la qualité et à la rapidité du service, à la propreté et à l'accueil ainsi qu'à l'expérience en restaurant présentent une note médiane de quatre étoiles.
+
+Ces différences se retrouvent dans les notes moyennes : elles varient de 2,19 sur 5 pour le drive, l'attente et les horaires à 3,89 pour la qualité et la rapidité du service. Les sentiments étant construits à partir des étoiles, ces deux résultats ne sont pas indépendants. Nous conservons le tableau des notes pour compléter le graphique des sentiments sans afficher une seconde distribution graphique. Ces résultats permettent d'identifier les sujets associés aux évaluations les plus faibles, mais ne permettent pas d'établir que ces sujets sont à eux seuls responsables des notes attribuées.
+
+# Analyse multithématique
+
+Nous retenons provisoirement un seuil de 20 % pour considérer un thème comme présent dans un avis modélisé. Ce seuil est descriptif et devra être testé. La matrice indique le nombre d'avis pour lesquels deux thèmes dépassent simultanément ce seuil, rapporté à tous les avis modélisés. La diagonale représente la fréquence de présence de chaque thème.
+
+```{r cooccurrences, fig.height=4.5}
+seuil <- .20
+presence <- 1L * (P[modelise, , drop = FALSE] >= seuil)
+cooccurrence <- 100 * crossprod(presence) / nrow(presence)
+rownames(cooccurrence) <- colnames(cooccurrence) <- unname(noms)
+mat <- as.data.frame(as.table(cooccurrence))
+names(mat) <- c("Theme1", "Theme2", "Part")
+ggplot(mat, aes(Theme1, Theme2, fill = Part)) + geom_tile() +
+  geom_text(aes(label = sprintf("%.1f", Part)), size = 2.7) +
+  scale_fill_gradient(low = "white", high = "steelblue") +
+  labs(title = "Présence conjointe des thèmes", x = NULL, y = NULL,
+       fill = "Avis (%)") + style +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+        axis.text.y = element_text(size = 7))
+print(round(100 * prop.table(table(rowSums(presence))), 1))
+```
+
+En retenant un seuil de 20 %, nous observons que 43,5 % des avis modélisés sont associés à un seul thème, contre 47,4 % à deux thèmes et 9,1 % à trois thèmes ou plus. Ainsi, plus de la moitié des avis abordent potentiellement plusieurs sujets selon le modèle. L'association la plus fréquente concerne la gestion des commandes et le personnel (6,9 % des avis modélisés), suivie de la gestion des commandes et des produits (5,7 %). Ces résultats montrent l'intérêt de conserver les proportions de chaque thème plutôt que de retenir uniquement le thème dominant. Il faut cependant prendre en compte le seuil choisi et le fait que les thèmes les plus fréquents ont davantage d'occasions d'apparaître ensemble. Ces résultats permettent également de mieux comprendre certaines affectations considérées comme incertaines précédemment. En effet, la présence de plusieurs sujets au sein d'un même commentaire peut expliquer la difficulté du modèle à identifier un thème dominant.
+
+# Comparaison des restaurants
+
+Nous comparons les proportions conditionnelles parmi les avis thématiques identifiés de chaque restaurant. Pour limiter les résultats instables et la taille du graphique, nous affichons les dix établissements ayant le plus d'avis identifiés parmi ceux qui en comptent au moins 30. Les autres établissements restent dans le jeu de données. Les différences observées ne prouvent pas des différences de qualité réelle.
+
+```{r restaurants, fig.height=4.5}
+rest <- avis %>% filter(!is.na(store_address), nzchar(store_address))
+selection <- rest %>% count(store_address, sort = TRUE) %>%
+  filter(n >= 30) %>% slice_head(n = 10)
+if (nrow(selection)) {
+  selection$Restaurant <- paste0("R", seq_len(nrow(selection)))
+  # Les adresses complètes restent disponibles dans selection.
+  # Nous retirons le pays, commun aux dix établissements, de l'affichage.
+  print(data.frame(Restaurant = selection$Restaurant,
+                   Adresse = sub(", United States$", "", selection$store_address),
+                   Avis = selection$n), row.names = FALSE)
+  tab <- table(factor(rest$store_address, levels = selection$store_address),
+               factor(rest$Theme, levels = unname(noms)))
+  rownames(tab) <- selection$Restaurant
+  mat_rest <- as.data.frame(as.table(100 * prop.table(tab, 1)))
+  names(mat_rest) <- c("Restaurant", "Theme", "Part")
+  ggplot(mat_rest, aes(Theme, Restaurant, fill = Part)) + geom_tile() +
+    geom_text(aes(label = sprintf("%.0f", Part)), size = 2.8) +
+    scale_fill_gradient(low = "white", high = "steelblue") +
+    labs(title = "Répartition thématique par restaurant", x = NULL,
+         y = NULL, fill = "Avis (%)") + style +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7))
+}
+```
+
+Nous observons des différences dans la répartition des thèmes selon les établissements. Par exemple, la gestion des commandes représente 31 % des avis thématiques identifiés du restaurant R1 à Orlando et 28 % de ceux du restaurant R2 à Kissimmee, contre 15 % pour le restaurant R5 à North Hollywood. Nous constatons également que les avis concernant le drive, l'attente et les horaires représentent 20 % des avis du restaurant R4 à Miami, contre seulement 5 % pour le restaurant R10 à New York.
+
+Ces différences pourraient notamment s'expliquer par les caractéristiques propres à chaque établissement, sa localisation ou les habitudes de sa clientèle. Il faut cependant prendre en compte le fait que nous étudions uniquement les sujets abordés et non les sentiments associés à ceux-ci. Une comparaison plus approfondie nécessiterait donc de croiser les thèmes et les notes attribuées au sein de chaque établissement.
+
+# Bilan et limites
+
+À partir des différentes analyses réalisées dans cette partie, nous pouvons retenir trois principaux constats. Tout d'abord, notre modèle permet d'associer 24 512 avis à un thème dominant identifié, soit 73,8 % du corpus, la gestion des commandes étant le sujet le plus représenté. Ensuite, les avis concernant le drive, l'attente et les horaires ainsi que la gestion des commandes sont associés aux notes moyennes les plus faibles. Enfin, plus de la moitié des avis modélisés présentent au moins deux thèmes dont la proportion atteint 20 %, ce qui montre l'intérêt de l'approche multithématique.
+
+Il faut cependant prendre en compte certaines limites de notre étude. Les thèmes obtenus peuvent se chevaucher et leurs noms reposent sur notre interprétation. De plus, les proportions issues du LDA ne constituent pas des probabilités d'exactitude et les seuils utilisés pour identifier les avis incertains ou multithématiques restent à valider. Une lecture humaine d'un échantillon d'avis, incluant des affectations certaines et incertaines, sera donc nécessaire pour mieux évaluer la pertinence du modèle. Enfin, les répétitions sont conservées afin de décrire le corpus collecté et les résultats ne peuvent pas être généralisés à l'ensemble des restaurants McDonald's.
+
+Il serait également intéressant de comparer ces premiers résultats à ceux obtenus à partir d'autres méthodes de modélisation des thèmes, afin de déterminer si les sujets identifiés se retrouvent indépendamment de la méthode utilisée. Dans un premier temps, nous chercherons à étudier l'évolution temporelle des thèmes identifiés par notre modèle LDA.
