@@ -1,0 +1,522 @@
+---
+title: "Première baseline : TF-IDF et régression logistique"
+author: "Loïc ALLEAUME et Dina Kerkour"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 5
+    number_sections: false
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+\newpage
+
+# Objectif
+
+Cette première expérience construit une baseline de classification des sentiments :
+
+- texte utilisé : `review_clean` ;
+- cible : `sentiment` ;
+- vectorisation TF-IDF avec unigrammes et bigrammes ;
+- régression logistique sans pondération des classes (`class_weight=None`) ;
+- évaluation sur le jeu de **validation** uniquement.
+
+Les fichiers `train.csv` et `validation.csv` sont déjà préparés. Le découpage et le nettoyage ne sont donc pas refaits dans ce notebook. Le fichier `test.csv` reste réservé à l'évaluation finale et n'est pas chargé ici.
+
+# 1. Configuration de Python avec reticulate
+
+Le notebook utilise l'environnement Python `.venv` situé à la racine du projet. Le code recherche la racine du dépôt à partir du répertoire de travail : il fonctionne si le rendu est lancé depuis la racine du projet ou depuis `notebooks/`.
+
+```{r config-reticulate}
+# Chercher la racine du projet dans le répertoire courant ou son parent.
+racines_possibles <- unique(normalizePath(
+  c(getwd(), file.path(getwd(), "..")),
+  winslash = "/",
+  mustWork = FALSE
+))
+
+# La racine doit contenir les deux CSV déjà préparés.
+racines_valides <- vapply(
+  racines_possibles,
+  function(dossier) {
+    file.exists(file.path(dossier, "results", "sentiment", "train.csv")) &&
+      file.exists(file.path(dossier, "results", "sentiment", "validation.csv"))
+  },
+  logical(1)
+)
+
+if (!any(racines_valides)) {
+  stop(
+    "Impossible de trouver la racine du projet. Lancez le rendu depuis le dossier du projet ou depuis notebooks/.\n",
+    "Répertoires vérifiés :\n",
+    paste(racines_possibles, collapse = "\n")
+  )
+}
+
+racine <- racines_possibles[which(racines_valides)[1]]
+
+# Python du .venv : Scripts/python.exe sous Windows, bin/python sous Linux/macOS.
+candidats_python <- file.path(
+  racine,
+  ".venv",
+  c("Scripts/python.exe", "bin/python")
+)
+python_trouve <- candidats_python[file.exists(candidats_python)]
+
+if (length(python_trouve) == 0) {
+  stop(
+    "Python de l'environnement .venv introuvable. Chemins testés :\n",
+    paste(candidats_python, collapse = "\n"),
+    "\nVérifiez que l'environnement .venv existe à la racine du projet."
+  )
+}
+
+python_venv <- normalizePath(python_trouve[1], winslash = "/", mustWork = TRUE)
+
+# Transmettre le chemin du projet à Python et sélectionner le bon interpréteur.
+# Si un autre Python a déjà été initialisé dans cette session R, redémarrer R avant le rendu.
+Sys.setenv(
+  RETICULATE_PYTHON = python_venv,
+  PROJET_RACINE = racine
+)
+
+library(reticulate)
+reticulate::use_python(python_venv, required = TRUE)
+
+# Vérifier les bibliothèques nécessaires dans le .venv sélectionné.
+modules_requis <- c("pandas", "sklearn")
+modules_absents <- modules_requis[!vapply(
+  modules_requis,
+  reticulate::py_module_available,
+  logical(1)
+)]
+
+if (length(modules_absents) > 0) {
+  stop(
+    "Modules Python manquants dans .venv : ", paste(modules_absents, collapse = ", "),
+    "\nDepuis la racine du projet, activez .venv puis installez :\n",
+    "python -m pip install pandas scikit-learn matplotlib"
+  )
+}
+
+cat("Interpréteur Python sélectionné :", basename(python_venv), "\n")
+```
+
+# 2. Chargement des données
+
+On charge uniquement `train.csv` et `validation.csv`. Le jeu de test n'est ni ouvert ni utilisé dans cette première expérience.
+
+```{python imports-et-chemins}
+import os
+import sys
+import time
+import unicodedata
+from pathlib import Path
+
+import pandas as pd
+import sklearn
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    classification_report,
+    confusion_matrix,
+    f1_score,
+    precision_recall_fscore_support,
+    precision_score,
+    recall_score,
+)
+
+# Le chemin est transmis par R dans la variable d'environnement PROJET_RACINE.
+if "PROJET_RACINE" not in os.environ:
+    raise EnvironmentError("La variable PROJET_RACINE n'a pas été définie par le chunk R.")
+
+RACINE = Path(os.environ["PROJET_RACINE"]).resolve()
+DOSSIER_DONNEES = RACINE / "results" / "sentiment"
+FICHIER_TRAIN = DOSSIER_DONNEES / "train.csv"
+FICHIER_VALIDATION = DOSSIER_DONNEES / "validation.csv"
+
+COL_TEXTE = "review_clean"
+COL_CIBLE = "sentiment"
+GRAINE = 42
+
+for fichier in (FICHIER_TRAIN, FICHIER_VALIDATION):
+    if not fichier.is_file():
+        raise FileNotFoundError(f"Fichier introuvable : {fichier}")
+
+print("Version de Python :", sys.version.split()[0])
+print("Version de pandas :", pd.__version__)
+print("Version de scikit-learn :", sklearn.__version__)
+print("Dossier des données : results/sentiment/")
+```
+
+```{python chargement}
+# keep_default_na=False évite de transformer automatiquement certains textes,
+# comme "NA" ou "None", en valeurs manquantes.
+train = pd.read_csv(FICHIER_TRAIN, encoding="utf-8", keep_default_na=False)
+validation = pd.read_csv(FICHIER_VALIDATION, encoding="utf-8", keep_default_na=False)
+
+print("Train      :", train.shape[0], "lignes et", train.shape[1], "colonnes")
+print("Validation :", validation.shape[0], "lignes et", validation.shape[1], "colonnes")
+```
+
+# 3. Vérification des données et contrôle des fuites
+
+On vérifie la présence des colonnes nécessaires, l'absence de textes vides et la cohérence des classes. On vérifie également qu'un même `group_id` ou un même texte préparé ne se retrouve pas à la fois dans train et validation. En cas de chevauchement, le notebook s'arrête pour éviter d'évaluer le modèle sur des données déjà vues.
+
+```{python verification}
+for nom, donnees in [("train", train), ("validation", validation)]:
+    print(f"--- {nom} ---")
+    print("Colonnes :", list(donnees.columns))
+
+    colonnes_manquantes = [
+        colonne for colonne in (COL_TEXTE, COL_CIBLE, "group_id")
+        if colonne not in donnees.columns
+    ]
+    if colonnes_manquantes:
+        raise ValueError(f"{nom} : colonnes attendues absentes : {colonnes_manquantes}")
+
+    textes = donnees[COL_TEXTE].astype(str).str.strip()
+    nb_textes_vides = int(textes.eq("").sum())
+    print(f"Textes vides dans {COL_TEXTE} :", nb_textes_vides)
+    if nb_textes_vides > 0:
+        raise ValueError(f"{nom} contient {nb_textes_vides} texte(s) vide(s) dans {COL_TEXTE}.")
+
+    identifiants = donnees["group_id"].astype(str).str.strip()
+    nb_identifiants_vides = int(identifiants.eq("").sum())
+    if nb_identifiants_vides > 0:
+        raise ValueError(f"{nom} contient {nb_identifiants_vides} group_id vide(s).")
+
+    if donnees[COL_CIBLE].astype(str).str.strip().eq("").any():
+        raise ValueError(f"{nom} contient au moins une étiquette sentiment vide.")
+
+# Vérifier que les trois classes sont présentes dans les deux ensembles.
+classes_train = set(train[COL_CIBLE].unique())
+classes_validation = set(validation[COL_CIBLE].unique())
+
+if len(classes_train) != 3 or classes_train != classes_validation:
+    raise ValueError(
+        "On attend les trois mêmes classes dans train et validation. "
+        f"Train : {sorted(classes_train)} ; validation : {sorted(classes_validation)}"
+    )
+
+# Ordonner les étiquettes : négatif, neutre, positif.
+def rang_sentiment(etiquette):
+    sans_accent = unicodedata.normalize("NFKD", str(etiquette).lower())
+    sans_accent = "".join(
+        caractere for caractere in sans_accent
+        if not unicodedata.combining(caractere)
+    )
+    for debut, rang in [("neg", 0), ("neu", 1), ("pos", 2)]:
+        if sans_accent.startswith(debut):
+            return rang
+    return 3
+
+etiquettes_non_reconnues = [
+    etiquette for etiquette in classes_train if rang_sentiment(etiquette) == 3
+]
+if etiquettes_non_reconnues:
+    raise ValueError(
+        "Certaines étiquettes ne sont pas reconnues comme négatif, neutre ou positif : "
+        f"{etiquettes_non_reconnues}"
+    )
+
+CLASSES = sorted(classes_train, key=rang_sentiment)
+print("\nClasses (ordre utilisé dans les résultats) :", CLASSES)
+
+# Contrôle 1 : un group_id ne doit apparaître que dans un seul ensemble.
+ids_train = set(train["group_id"].astype(str).str.strip())
+ids_validation = set(validation["group_id"].astype(str).str.strip())
+ids_communs = ids_train.intersection(ids_validation)
+
+print("group_id communs entre train et validation :", len(ids_communs))
+if ids_communs:
+    exemples = list(ids_communs)[:5]
+    raise ValueError(
+        "Fuite détectée : des group_id sont présents dans train et validation. "
+        f"Exemples : {exemples}"
+    )
+
+# Contrôle 2 : un même texte préparé ne doit pas être présent dans les deux ensembles.
+textes_train = set(train[COL_TEXTE].astype(str).str.strip())
+textes_validation = set(validation[COL_TEXTE].astype(str).str.strip())
+textes_communs = textes_train.intersection(textes_validation)
+
+print("review_clean communs entre train et validation :", len(textes_communs))
+if textes_communs:
+    exemples = list(textes_communs)[:3]
+    raise ValueError(
+        "Fuite détectée : certains review_clean sont présents dans train et validation. "
+        f"Exemples : {exemples}"
+    )
+
+print("Contrôles de fuite réussis : aucun group_id ni review_clean commun.")
+```
+
+# 4. Distribution des classes
+
+```{python distribution}
+lignes = []
+for classe in CLASSES:
+    ligne = {"classe": classe}
+    for nom, donnees in [("train", train), ("validation", validation)]:
+        effectif = int((donnees[COL_CIBLE] == classe).sum())
+        ligne[f"{nom} (effectif)"] = effectif
+        ligne[f"{nom} (%)"] = round(100 * effectif / len(donnees), 2)
+    lignes.append(ligne)
+
+distribution = pd.DataFrame(lignes).set_index("classe")
+print(distribution.to_string())
+```
+
+La répartition des classes est presque identique dans train et validation. Les avis négatifs représentent environ 42,6 % des données et les avis positifs environ 43,5 %. Les avis neutres sont moins nombreux, avec 13,9 %.
+
+Cette différence est importante à garder en tête pour lire les résultats. Le modèle dispose de moins d'avis neutres que d'avis négatifs ou positifs.
+
+# 5. Vectorisation TF-IDF
+
+Le vectoriseur est ajusté uniquement sur train (`fit_transform`). Il apprend donc son vocabulaire à partir des données d'entraînement. La validation sera ensuite transformée avec ce même vocabulaire, sans nouvel ajustement.
+
+Les unigrammes correspondent aux mots isolés ; les bigrammes correspondent aux groupes de deux mots consécutifs. Les bigrammes peuvent notamment aider à représenter certaines expressions comme « not good ».
+
+Le paramètre `lowercase=True` est activé par défaut : le vectoriseur met donc les textes en minuscules, même si cette transformation n'a pas été faite dans `review_clean`. Le paramètre `token_pattern` par défaut ne conserve que les suites d'au moins deux caractères alphanumériques. La ponctuation, les emojis et les mots d'une seule lettre ne sont donc pas représentés comme termes dans cette vectorisation.
+
+```{python tfidf}
+X_texte_train = train[COL_TEXTE].astype(str)
+y_train = train[COL_CIBLE]
+
+vectoriseur = TfidfVectorizer(ngram_range=(1, 2))
+
+debut = time.perf_counter()
+X_train = vectoriseur.fit_transform(X_texte_train)
+temps_tfidf_train = time.perf_counter() - debut
+
+print(
+    "Matrice TF-IDF (train) :",
+    X_train.shape[0], "avis x", X_train.shape[1], "termes"
+)
+print(f"Temps d'ajustement du TF-IDF sur train : {temps_tfidf_train:.3f} s")
+```
+
+La matrice obtenue contient 15 470 avis et 133 839 termes. Le vocabulaire est appris uniquement à partir des avis d'entraînement. La validation est ensuite représentée avec ce même vocabulaire.
+
+# 6. Régression logistique sans pondération
+
+`class_weight=None` signifie qu'aucune pondération supplémentaire n'est appliquée aux classes dans cette première expérience. La question de l'équilibrage sera étudiée séparément.
+
+```{python regression-logistique}
+modele = LogisticRegression(
+    class_weight=None,
+    max_iter=1000,
+    random_state=GRAINE
+)
+
+debut = time.perf_counter()
+modele.fit(X_train, y_train)
+temps_entrainement_modele = time.perf_counter() - debut
+
+parametres = modele.get_params()
+print("Paramètres utilisés :")
+for nom_parametre in ("C", "class_weight", "max_iter", "solver"):
+    print(f"- {nom_parametre} : {parametres[nom_parametre]}")
+
+print(
+    f"Temps d'entraînement de la régression logistique : "
+    f"{temps_entrainement_modele:.3f} s"
+)
+```
+
+# 7. Prédiction sur la validation
+
+La validation est transformée avec le vocabulaire appris sur train (`transform`, sans réajustement), puis le modèle réalise les prédictions.
+
+```{python prediction}
+X_texte_validation = validation[COL_TEXTE].astype(str)
+y_validation = validation[COL_CIBLE]
+
+debut = time.perf_counter()
+X_validation = vectoriseur.transform(X_texte_validation)
+temps_tfidf_validation = time.perf_counter() - debut
+
+debut = time.perf_counter()
+y_pred = modele.predict(X_validation)
+temps_prediction = time.perf_counter() - debut
+
+print(
+    "Matrice TF-IDF (validation) :",
+    X_validation.shape[0], "avis x", X_validation.shape[1], "termes"
+)
+print("Nombre de prédictions :", len(y_pred))
+```
+
+# 8. Métriques
+
+Le F1 macro est la métrique principale : il calcule la moyenne du F1 de chaque classe en leur donnant le même poids.
+
+```{python metriques}
+resume = pd.DataFrame({
+    "valeur": {
+        "F1 macro": f1_score(
+            y_validation, y_pred, labels=CLASSES,
+            average="macro", zero_division=0
+        ),
+        "Précision macro": precision_score(
+            y_validation, y_pred, labels=CLASSES,
+            average="macro", zero_division=0
+        ),
+        "Rappel macro": recall_score(
+            y_validation, y_pred, labels=CLASSES,
+            average="macro", zero_division=0
+        ),
+    }
+})
+print(resume.round(4).to_string())
+
+precision, rappel, f1, support = precision_recall_fscore_support(
+    y_validation,
+    y_pred,
+    labels=CLASSES,
+    zero_division=0
+)
+
+par_classe = pd.DataFrame(
+    {
+        "précision": precision,
+        "rappel": rappel,
+        "F1": f1,
+        "support": support,
+    },
+    index=CLASSES
+)
+
+print("\nMétriques par classe :")
+print(par_classe.round(4).to_string())
+```
+
+Pour cette exécution, le F1 macro obtenu sur la validation est de 0,6309. La précision macro est de 0,7143 et le rappel macro de 0,6366.
+
+Les résultats sont différents selon les classes. Les avis négatifs et positifs ont des F1 proches de 0,83. En revanche, le F1 des avis neutres est de 0,2253. Leur rappel est particulièrement faible (0,1407) : le modèle retrouve donc peu d'avis réellement neutres. La précision des avis neutres est de 0,5652, ce qui signifie que les prédictions neutres sont correctes un peu plus d'une fois sur deux, mais qu'une grande partie des vrais avis neutres ne sont pas repérés.
+
+# 9. Rapport de classification
+
+```{python rapport}
+print(
+    classification_report(
+        y_validation,
+        y_pred,
+        labels=CLASSES,
+        digits=4,
+        zero_division=0
+    )
+)
+```
+
+Pour cette exécution, l'accuracy est de 0,7807. Cette valeur donne une première indication sur les prédictions, mais elle ne montre pas à elle seule les différences entre les trois classes. Le F1 macro et les résultats par classe permettent de mieux voir les difficultés rencontrées sur les avis neutres.
+
+# 10. Matrice de confusion
+
+Les lignes correspondent aux classes réelles et les colonnes aux classes prédites.
+
+```{python matrice-confusion}
+matrice = confusion_matrix(y_validation, y_pred, labels=CLASSES)
+
+noms_lignes = [f"Réel : {classe}" for classe in CLASSES]
+noms_colonnes = [f"Prédit : {classe}" for classe in CLASSES]
+
+print("Effectifs :")
+print(
+    pd.DataFrame(
+        matrice,
+        index=noms_lignes,
+        columns=noms_colonnes
+    ).to_string()
+)
+
+# Pourcentage de prédictions pour chaque classe réelle (chaque ligne totalise 100 %).
+matrice_pct = 100 * matrice / matrice.sum(axis=1, keepdims=True)
+print("\nPourcentage par classe réelle :")
+print(
+    pd.DataFrame(
+        matrice_pct,
+        index=noms_lignes,
+        columns=noms_colonnes
+    ).round(1).to_string()
+)
+```
+
+```{python matrice-graphique}
+# Le graphique est facultatif : les tableaux précédents restent disponibles sans matplotlib.
+try:
+    import matplotlib.pyplot as plt
+    from sklearn.metrics import ConfusionMatrixDisplay
+
+    figure, axe = plt.subplots(figsize=(5.5, 4.5))
+    affichage = ConfusionMatrixDisplay(
+        confusion_matrix=matrice,
+        display_labels=CLASSES
+    )
+    affichage.plot(ax=axe, cmap="Blues", colorbar=False)
+    axe.set_title("Matrice de confusion - validation")
+    plt.tight_layout()
+    plt.show()
+except ImportError:
+    print("matplotlib n'est pas installé : seuls les tableaux sont affichés.")
+```
+
+La matrice de confusion montre que 1 272 avis négatifs sur 1 411 sont correctement classés. Pour les avis positifs, 1 251 avis sur 1 442 sont correctement classés.
+
+Les avis neutres sont beaucoup moins bien reconnus : seuls 65 avis sur 462 sont classés comme neutres, soit 14,1 %. Parmi les avis réellement neutres, 211 sont classés comme négatifs et 186 comme positifs. Le modèle a donc tendance à attribuer un sentiment négatif ou positif aux avis neutres.
+
+# 11. Temps d'entraînement et d'inférence
+
+- **Entraînement** : ajustement du TF-IDF sur train + entraînement de la régression logistique.
+- **Inférence** : transformation TF-IDF de la validation + prédiction par le modèle.
+
+Les temps dépendent de la machine et peuvent varier légèrement d'une exécution à l'autre.
+
+```{python temps}
+temps_entrainement = temps_tfidf_train + temps_entrainement_modele
+temps_inference = temps_tfidf_validation + temps_prediction
+
+temps = pd.DataFrame({
+    "secondes": {
+        "TF-IDF : fit_transform (train)": temps_tfidf_train,
+        "Régression logistique : fit (train)": temps_entrainement_modele,
+        "TOTAL entraînement": temps_entrainement,
+        "TF-IDF : transform (validation)": temps_tfidf_validation,
+        "Régression logistique : predict (validation)": temps_prediction,
+        "TOTAL inférence": temps_inference,
+    }
+})
+
+print(temps.round(4).to_string())
+print(
+    f"\nInférence : {1000 * temps_inference / len(validation):.4f} ms par avis "
+    f"({len(validation)} avis de validation)"
+)
+```
+
+Lors de cette exécution, l'entraînement complet prend environ 7,46 secondes. La transformation TF-IDF et la prédiction sur les 3 315 avis de validation prennent environ 0,19 seconde, soit 0,0558 ms par avis.
+
+Ces temps donnent un premier repère pour cette expérience. Ils dépendent de la machine utilisée et peuvent varier d'une exécution à l'autre.
+
+# 12. Bilan de la première baseline
+
+Cette première baseline classe plutôt bien les avis négatifs et positifs. Les résultats sont plus faibles pour les avis neutres, qui sont souvent classés comme négatifs ou positifs.
+
+Le F1 macro de 0,6309 résume ces différences entre les classes. Le principal point à améliorer est donc la reconnaissance des avis neutres.
+
+# 13. Suite du travail
+
+Cette baseline servira de référence pour les expériences suivantes : SVM, Naive Bayes, comparaison des profils de nettoyage, étude de la pondération des classes et comparaison avec DistilBERT. Ces expériences seront réalisées dans des étapes séparées afin de conserver un protocole comparable.
+
