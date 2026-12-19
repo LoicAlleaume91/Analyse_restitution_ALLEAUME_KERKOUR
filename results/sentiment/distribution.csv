@@ -1,0 +1,10 @@
+﻿ensemble,sentiment,effectif,proportion
+train,neutre,2156,0.1394
+train,négatif,6582,0.4255
+train,positif,6732,0.4352
+validation,neutre,462,0.1394
+validation,négatif,1411,0.4256
+validation,positif,1442,0.435
+test,neutre,462,0.1393
+test,négatif,1411,0.4255
+test,positif,1443,0.4352
