@@ -1,0 +1,2 @@
+﻿modele,ensemble,nb_avis,f1_macro,precision_macro,rappel_macro,accuracy
+distilbert/distilbert-base-uncased,validation,3315,0.6949094662494484,0.7012304846930056,0.6919767846880065,0.7975867269984918
