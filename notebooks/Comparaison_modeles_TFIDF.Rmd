@@ -1,0 +1,451 @@
+---
+title: "Comparaison de trois modèles classiques avec TF-IDF"
+author: "Loïc ALLEAUME et Dina Kerkour"
+date: "2026-12-20"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 4
+    number_sections: false
+knit: |
+  (function(input, ...) {
+    input <- normalizePath(input, winslash = "/", mustWork = TRUE)
+    racine_projet <- normalizePath(
+      file.path(dirname(input), ".."),
+      winslash = "/",
+      mustWork = TRUE
+    )
+    dossier_sortie <- file.path(racine_projet, "docs", "modelisation")
+    dir.create(dossier_sortie, recursive = TRUE, showWarnings = FALSE)
+
+    rmarkdown::render(
+      input = input,
+      output_dir = dossier_sortie,
+      knit_root_dir = dirname(input),
+      envir = globalenv()
+    )
+  })
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+```{r initialisation-python, include=FALSE}
+# Initialisation technique reprise de la baseline ; elle n'est pas affichée dans le PDF.
+repertoires_possibles <- unique(normalizePath(
+  c(getwd(), file.path(getwd(), "..")),
+  winslash = "/",
+  mustWork = FALSE
+))
+
+if (.Platform$OS.type == "windows") {
+  chemin_python <- file.path(".venv", "Scripts", "python.exe")
+} else {
+  chemin_python <- file.path(".venv", "bin", "python")
+}
+
+racines_valides <- vapply(
+  repertoires_possibles,
+  function(dossier) {
+    file.exists(file.path(dossier, chemin_python)) &&
+      dir.exists(file.path(dossier, "results", "sentiment"))
+  },
+  logical(1)
+)
+
+if (!any(racines_valides)) {
+  stop("Impossible de retrouver la racine du projet et son environnement .venv.")
+}
+
+racine_projet <- repertoires_possibles[which(racines_valides)[1]]
+python_venv <- file.path(racine_projet, chemin_python)
+
+Sys.setenv(
+  RETICULATE_PYTHON = normalizePath(python_venv, winslash = "/"),
+  PROJET_RACINE = racine_projet
+)
+
+library(reticulate)
+reticulate::use_python(python_venv, required = TRUE)
+```
+
+\newpage
+
+# Objectif
+
+Cette expérience compare trois modèles de classification des sentiments à partir de la même représentation TF-IDF :
+
+- la régression logistique, qui sert de baseline ;
+- `LinearSVC` ;
+- `MultinomialNB`.
+
+Le protocole reprend celui de la première baseline : le texte utilisé est `review_clean`, la cible est `sentiment` et l'évaluation est réalisée sur le jeu de validation uniquement. Les fichiers `train.csv` et `validation.csv` sont déjà préparés. Le nettoyage et le découpage ne sont donc pas refaits. Le jeu de test reste réservé à l'évaluation finale.
+
+La vectorisation TF-IDF est recalculée une seule fois dans ce notebook, avec les mêmes paramètres que dans la baseline, puis les mêmes matrices sont utilisées pour les trois modèles. Aucun modèle n'utilise de pondération des classes et aucun hyperparamètre n'est optimisé à cette étape.
+
+# 1. Chargement des données
+
+On reprend les fichiers `train.csv` et `validation.csv` utilisés dans la première baseline. On conserve `review_clean` comme texte et `sentiment` comme variable à prédire.
+
+```{python chargement}
+import os
+import time
+from pathlib import Path
+
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    confusion_matrix,
+    f1_score,
+    precision_recall_fscore_support,
+    precision_score,
+    recall_score,
+)
+from sklearn.naive_bayes import MultinomialNB
+from sklearn.svm import LinearSVC
+
+RACINE = Path(os.environ["PROJET_RACINE"])
+DOSSIER_DONNEES = RACINE / "results" / "sentiment"
+
+# Les données sont déjà préparées dans le projet.
+train = pd.read_csv(
+    DOSSIER_DONNEES / "train.csv",
+    encoding="utf-8-sig",
+    keep_default_na=False
+)
+validation = pd.read_csv(
+    DOSSIER_DONNEES / "validation.csv",
+    encoding="utf-8-sig",
+    keep_default_na=False
+)
+
+COL_TEXTE = "review_clean"
+COL_CIBLE = "sentiment"
+GRAINE = 42
+CLASSES = ["négatif", "neutre", "positif"]
+CLASSE_NEUTRE = "neutre"
+
+y_train = train[COL_CIBLE]
+y_validation = validation[COL_CIBLE]
+```
+
+# 2. Vectorisation TF-IDF
+
+Comme dans la première baseline, le vectoriseur utilise les unigrammes et les bigrammes (`ngram_range=(1, 2)`). Il est ajusté uniquement sur train (`fit_transform`) pour apprendre le vocabulaire à partir des avis d'entraînement. La validation est ensuite transformée avec ce même vocabulaire (`transform`).
+
+Cette étape est effectuée une seule fois : les trois modèles reçoivent ainsi exactement les mêmes matrices `X_train` et `X_validation`.
+
+```{python tfidf}
+vectoriseur = TfidfVectorizer(ngram_range=(1, 2))
+
+X_texte_train = train[COL_TEXTE].astype(str)
+debut = time.perf_counter()
+X_train = vectoriseur.fit_transform(X_texte_train)
+temps_tfidf_train = time.perf_counter() - debut
+
+X_texte_validation = validation[COL_TEXTE].astype(str)
+debut = time.perf_counter()
+X_validation = vectoriseur.transform(X_texte_validation)
+temps_tfidf_validation = time.perf_counter() - debut
+
+print(
+    "Matrice TF-IDF (train) :",
+    X_train.shape[0], "avis x", X_train.shape[1], "termes"
+)
+print(
+    "Matrice TF-IDF (validation) :",
+    X_validation.shape[0], "avis x", X_validation.shape[1], "termes"
+)
+```
+
+# 3. Définition des modèles
+
+Les trois modèles sont définis avec des paramètres explicites. La régression logistique reprend les paramètres de la première baseline. Aucune pondération des classes n'est appliquée.
+
+- **Régression logistique** : `class_weight=None`, `max_iter=1000` et `random_state=42`, comme dans la baseline.
+- **LinearSVC** : modèle linéaire à vecteurs de support, avec `C=1.0`, `class_weight=None`, `dual=True` et `max_iter=10000`.
+- **MultinomialNB** : modèle bayésien naïf multinomial, avec `alpha=1.0` et `fit_prior=True`.
+
+```{python definition-modeles}
+modeles = {
+    "Régression logistique": LogisticRegression(
+        class_weight=None,
+        max_iter=1000,
+        random_state=GRAINE
+    ),
+    "LinearSVC": LinearSVC(
+        C=1.0,
+        class_weight=None,
+        dual=True,
+        max_iter=10000,
+        random_state=GRAINE
+    ),
+    "MultinomialNB": MultinomialNB(
+        alpha=1.0,
+        fit_prior=True
+    ),
+}
+
+parametres = pd.DataFrame.from_dict(
+    {
+        "Régression logistique": {
+            "class_weight": None,
+            "max_iter": 1000,
+            "random_state": GRAINE,
+        },
+        "LinearSVC": {
+            "C": 1.0,
+            "class_weight": None,
+            "dual": True,
+            "max_iter": 10000,
+            "random_state": GRAINE,
+        },
+        "MultinomialNB": {
+            "alpha": 1.0,
+            "fit_prior": True,
+        },
+    },
+    orient="index"
+)
+print("Paramètres utilisés :")
+print(parametres.fillna("—").to_string())
+```
+
+# 4. Entraînement
+
+Chaque modèle est entraîné sur la même matrice `X_train`. Le temps mesuré correspond uniquement à l'entraînement du modèle, sans la vectorisation TF-IDF.
+
+```{python entrainement}
+temps_modele = {}
+
+for nom_modele, modele in modeles.items():
+    debut = time.perf_counter()
+    modele.fit(X_train, y_train)
+    temps_modele[nom_modele] = time.perf_counter() - debut
+    print(f"{nom_modele} : {temps_modele[nom_modele]:.3f} s")
+
+# Vérifier que LinearSVC n'a pas atteint le nombre maximal d'itérations.
+iterations_svc = modeles["LinearSVC"].n_iter_
+print("Nombre d'itérations LinearSVC :", iterations_svc)
+if iterations_svc >= modeles["LinearSVC"].max_iter:
+    print("Attention : LinearSVC a atteint max_iter ; sa convergence doit être vérifiée.")
+```
+
+# 5. Prédiction sur la validation
+
+Chaque modèle prédit les sentiments des avis de validation à partir de la même matrice `X_validation`. Le temps mesuré correspond uniquement à l'appel de `predict`.
+
+```{python prediction}
+predictions = {}
+temps_prediction = {}
+
+for nom_modele, modele in modeles.items():
+    debut = time.perf_counter()
+    predictions[nom_modele] = modele.predict(X_validation)
+    temps_prediction[nom_modele] = time.perf_counter() - debut
+    print(
+        f"{nom_modele} : {len(predictions[nom_modele])} prédictions "
+        f"en {temps_prediction[nom_modele]:.4f} s"
+    )
+```
+
+# 6. Métriques
+
+Comme dans la première baseline, le F1 macro est la métrique principale. Il calcule la moyenne du F1 des trois classes en leur donnant le même poids.
+
+```{python metriques}
+resume = pd.DataFrame({
+    nom_modele: {
+        "F1 macro": f1_score(
+            y_validation, y_pred, labels=CLASSES,
+            average="macro", zero_division=0
+        ),
+        "Précision macro": precision_score(
+            y_validation, y_pred, labels=CLASSES,
+            average="macro", zero_division=0
+        ),
+        "Rappel macro": recall_score(
+            y_validation, y_pred, labels=CLASSES,
+            average="macro", zero_division=0
+        ),
+    }
+    for nom_modele, y_pred in predictions.items()
+})
+
+print("Métriques macro (validation) :")
+print(resume.round(4).to_string())
+
+par_classe = {}
+for nom_modele, y_pred in predictions.items():
+    precision, rappel, f1, support = precision_recall_fscore_support(
+        y_validation,
+        y_pred,
+        labels=CLASSES,
+        zero_division=0
+    )
+    par_classe[nom_modele] = pd.DataFrame(
+        {
+            "précision": precision,
+            "rappel": rappel,
+            "F1": f1,
+            "support": support,
+        },
+        index=CLASSES
+    )
+    print(f"\nMétriques par classe - {nom_modele} :")
+    print(par_classe[nom_modele].round(4).to_string())
+```
+
+Pour faciliter la comparaison, le tableau suivant regroupe les résultats de la classe neutre.
+
+```{python metriques-neutre}
+neutre = pd.DataFrame({
+    nom_modele: tableau.loc[CLASSE_NEUTRE, ["précision", "rappel", "F1"]]
+    for nom_modele, tableau in par_classe.items()
+}).T
+
+print("Classe neutre (validation) :")
+print(neutre.round(4).to_string())
+```
+
+# 7. Matrices de confusion
+
+Les lignes correspondent aux classes réelles et les colonnes aux classes prédites.
+
+```{python matrices-confusion}
+noms_lignes = [f"Réel : {classe}" for classe in CLASSES]
+noms_colonnes = [f"Prédit : {classe}" for classe in CLASSES]
+matrices = {}
+
+for nom_modele, y_pred in predictions.items():
+    matrice = confusion_matrix(y_validation, y_pred, labels=CLASSES)
+    matrices[nom_modele] = matrice
+
+    print(f"=== {nom_modele} ===")
+    print(pd.DataFrame(
+        matrice,
+        index=noms_lignes,
+        columns=noms_colonnes
+    ).to_string())
+
+    # Pourcentage de prédictions pour chaque classe réelle.
+    matrice_pct = 100 * matrice / matrice.sum(axis=1, keepdims=True)
+    print("\nPourcentage par classe réelle :")
+    print(pd.DataFrame(
+        matrice_pct,
+        index=noms_lignes,
+        columns=noms_colonnes
+    ).round(1).to_string())
+    print()
+```
+
+```{python matrices-graphique}
+import matplotlib.pyplot as plt
+from sklearn.metrics import ConfusionMatrixDisplay
+
+figure, axes = plt.subplots(1, len(matrices), figsize=(13, 4.2))
+for axe, (nom_modele, matrice) in zip(axes, matrices.items()):
+    affichage = ConfusionMatrixDisplay(
+        confusion_matrix=matrice,
+        display_labels=CLASSES
+    )
+    affichage.plot(ax=axe, cmap="Blues", colorbar=False)
+    affichage.ax_.set_title(nom_modele)
+    affichage.ax_.set_xlabel("Classe prédite")
+    affichage.ax_.set_ylabel("Classe réelle")
+
+figure.suptitle("Matrices de confusion - validation")
+plt.tight_layout()
+plt.show()
+```
+
+# 8. Temps d'entraînement et d'inférence
+
+- **Entraînement** : ajustement du TF-IDF sur train et entraînement du modèle. Le temps du TF-IDF est commun aux trois modèles.
+- **Inférence** : transformation TF-IDF de la validation et prédiction par le modèle. Le temps de transformation est également commun aux trois modèles.
+
+Les temps dépendent de la machine et peuvent varier d'une exécution à l'autre.
+
+```{python temps}
+nb_avis = len(validation)
+temps = {}
+
+for nom_modele in modeles:
+    entrainement = temps_tfidf_train + temps_modele[nom_modele]
+    inference = temps_tfidf_validation + temps_prediction[nom_modele]
+    temps[nom_modele] = {
+        "TF-IDF : fit_transform (train) (s)": temps_tfidf_train,
+        "Modèle : fit (train) (s)": temps_modele[nom_modele],
+        "TOTAL entraînement (s)": entrainement,
+        "TF-IDF : transform (validation) (s)": temps_tfidf_validation,
+        "Modèle : predict (validation) (s)": temps_prediction[nom_modele],
+        "TOTAL inférence (s)": inference,
+        "Inférence par avis (ms)": 1000 * inference / nb_avis,
+    }
+
+temps = pd.DataFrame(temps)
+print(temps.round(4).to_string())
+print(f"\nInférence calculée sur {nb_avis} avis de validation.")
+```
+
+# 9. Synthèse chiffrée
+
+Ce tableau reprend les meilleurs résultats et les temps les plus courts observés dans cette exécution.
+
+```{python synthese}
+meilleur_f1_macro = resume.loc["F1 macro"].idxmax()
+meilleur_f1_neutre = neutre["F1"].idxmax()
+meilleur_rappel_neutre = neutre["rappel"].idxmax()
+plus_rapide_entrainement = temps.loc["TOTAL entraînement (s)"].idxmin()
+plus_rapide_inference = temps.loc["TOTAL inférence (s)"].idxmin()
+
+print("Meilleur F1 macro :", meilleur_f1_macro,
+      f"({resume.loc['F1 macro', meilleur_f1_macro]:.4f})")
+print("Meilleur F1 de la classe neutre :", meilleur_f1_neutre,
+      f"({neutre.loc[meilleur_f1_neutre, 'F1']:.4f})")
+print("Meilleur rappel de la classe neutre :", meilleur_rappel_neutre,
+      f"({neutre.loc[meilleur_rappel_neutre, 'rappel']:.4f})")
+print("Plus court temps d'entraînement total :", plus_rapide_entrainement,
+      f"({temps.loc['TOTAL entraînement (s)', plus_rapide_entrainement]:.3f} s)")
+print("Plus court temps d'inférence total :", plus_rapide_inference,
+      f"({temps.loc['TOTAL inférence (s)', plus_rapide_inference]:.4f} s)")
+```
+
+# 10. Comparaison des trois modèles
+
+**Quel modèle obtient le meilleur F1 macro ?**
+
+LinearSVC obtient le meilleur F1 macro avec 0,6520. Il se situe devant la régression logistique (0,6309) et MultinomialNB (0,5339). L'écart avec la première baseline est de 0,0211. Le gain est donc présent, mais reste modéré.
+
+**Quel modèle traite le mieux la classe neutre ?**
+
+LinearSVC obtient le meilleur F1 pour la classe neutre (0,2870), contre 0,2253 pour la régression logistique. Son rappel est également plus élevé (0,2035 contre 0,1407) : il retrouve 94 avis neutres sur les 462, contre 65 pour la régression logistique.
+
+En revanche, sa précision sur cette classe est plus faible (0,4870 contre 0,5652). LinearSVC retrouve davantage d'avis neutres, mais fait aussi davantage de prédictions neutres incorrectes. MultinomialNB ne prédit aucun avis comme neutre : son rappel et son F1 pour cette classe sont donc nuls.
+
+**Quels compromis observe-t-on entre performances et temps ?**
+
+MultinomialNB est le plus rapide à entraîner, mais son F1 macro est le plus faible et il ne reconnaît aucun avis neutre. LinearSVC demande plus de temps que MultinomialNB, mais son entraînement reste nettement plus rapide que celui de la régression logistique, tout en obtenant un meilleur F1 macro.
+
+Les temps d'inférence sont très proches pour les trois modèles. La transformation TF-IDF représente la majeure partie de ce temps et elle est commune aux trois modèles. Les écarts mesurés sont faibles et peuvent varier d'une exécution à l'autre : ils ne permettent donc pas de départager réellement les modèles sur ce critère.
+
+**Quel modèle constitue la meilleure référence pour la suite ?**
+
+LinearSVC est retenu comme candidat de référence pour les prochaines expériences. Il obtient le meilleur F1 macro, améliore la détection des avis neutres par rapport à la régression logistique et demande moins de temps d'entraînement. La régression logistique reste la baseline initiale pour les comparaisons. Ce choix reste provisoire : il repose sur le jeu de validation et ne constitue pas encore l'évaluation finale.
+
+# 11. Suite du travail
+
+Parmi les trois modèles classiques comparés, LinearSVC obtient le meilleur F1 macro (0,6520). Cependant, la classe neutre reste difficile à reconnaître.
+
+La prochaine étape consiste à poursuivre la comparaison avec DistilBERT, afin de mesurer l'apport d'un modèle Transformer par rapport aux modèles classiques et de compléter le tableau comparatif des performances.
+
+Les expériences porteront ensuite sur l'effet du nettoyage, le déséquilibre des classes et la comparaison avec BERT et CamemBERT.
+
+Le jeu de test reste réservé à l'évaluation finale, une fois le modèle et ses paramètres choisis à partir du jeu de validation.
