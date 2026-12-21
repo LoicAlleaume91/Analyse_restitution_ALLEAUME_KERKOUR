@@ -1,0 +1,8 @@
+﻿modèle,f1_macro
+Régression logistique TF-IDF sans pondération,0.6309
+Régression logistique TF-IDF avec pondération,0.6808
+LinearSVC TF-IDF sans pondération,0.652
+LinearSVC TF-IDF avec pondération,0.6694
+DistilBERT sans pondération (ancienne référence),0.6949
+DistilBERT sans pondération (nouvelle exécution),0.6956648628704807
+DistilBERT avec pondération,0.7111486402046262
