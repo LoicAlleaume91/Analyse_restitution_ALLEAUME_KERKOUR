@@ -280,8 +280,4 @@ Un point de synchronisation hebdomadaire permettra de partager notre avancement 
 | 15 mars 2027 | Soutenance finale |
 
 
-- [ ] Faire le tableau de bord et la note de synthèse.
-- [ ] Sélectionner les configurations finales et effectuer l'évaluation sur le jeu de test réservé.
-- [ ] Préparer le rapport et la soutenance finale.
 
-Les résultats présentés dans cette section sont intermédiaires. Ils pourront être complétés ou actualisés à mesure que les expérimentations et les validations seront terminées.
