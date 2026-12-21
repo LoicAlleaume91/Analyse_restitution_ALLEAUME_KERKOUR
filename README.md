@@ -279,20 +279,9 @@ Un point de synchronisation hebdomadaire permettra de partager notre avancement 
 | 1er mars 2027 | Revue des résultats et corrections |
 | 15 mars 2027 | Soutenance finale |
 
-## 10. Avancement initial
 
-**Séance 1 : Lancement du projet, 10 novembre 2026**
+- [ ] Faire le tableau de bord et la note de synthèse.
+- [ ] Sélectionner les configurations finales et effectuer l'évaluation sur le jeu de test réservé.
+- [ ] Préparer le rapport et la soutenance finale.
 
-Travaux engagés :
-
-- [x] Choix du sujet.
-- [x] Choix du dataset McDonald's.
-- [x] Répartition des responsabilités.
-- [x] Premières propositions de problématique et d'objectifs.
-- [x] Mise en place du suivi des tâches sur Jira.
-- [x] Début de l'exploration des données sous R Markdown.
-- [x] Validation commune du README.
-- [ ] Confirmation du niveau du projet.
-- [ ] Première baseline TF-IDF.
-
-Cette première version du README présente notre cadrage initial. Elle sera complétée au fil du projet avec les choix techniques retenus, les résultats expérimentaux et les instructions nécessaires à la reproduction des analyses.
+Les résultats présentés dans cette section sont intermédiaires. Ils pourront être complétés ou actualisés à mesure que les expérimentations et les validations seront terminées.

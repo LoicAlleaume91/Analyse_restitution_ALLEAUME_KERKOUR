@@ -1,0 +1,687 @@
+---
+title: "Effet de la pondération des classes sur les modèles classiques"
+author: "Dina Kerkour et Loïc Alleaume"
+date: "2026-12-21"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 3
+    number_sections: false
+knit: |
+  (function(input, ...) {
+    input <- normalizePath(input, winslash = "/", mustWork = TRUE)
+    racine_projet <- normalizePath(
+      file.path(dirname(input), ".."),
+      winslash = "/",
+      mustWork = TRUE
+    )
+    dossier_sortie <- file.path(racine_projet, "docs", "modelisation")
+    dir.create(dossier_sortie, recursive = TRUE, showWarnings = FALSE)
+
+    rmarkdown::render(
+      input = input,
+      output_file = "Ponderation_modeles_classiques.pdf",
+      output_dir = dossier_sortie,
+      knit_root_dir = dirname(input),
+      envir = globalenv()
+    )
+  })
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+```{r initialisation-python, include=FALSE}
+repertoires_possibles <- unique(normalizePath(
+  c(getwd(), file.path(getwd(), "..")),
+  winslash = "/",
+  mustWork = FALSE
+))
+
+if (.Platform$OS.type == "windows") {
+  chemin_python <- file.path(".venv", "Scripts", "python.exe")
+} else {
+  chemin_python <- file.path(".venv", "bin", "python")
+}
+
+racines_valides <- vapply(
+  repertoires_possibles,
+  function(dossier) {
+    file.exists(file.path(dossier, chemin_python)) &&
+      file.exists(file.path(dossier, "results", "sentiment", "train.csv")) &&
+      file.exists(file.path(dossier, "results", "sentiment", "validation.csv"))
+  },
+  logical(1)
+)
+
+if (!any(racines_valides)) {
+  stop("Impossible de retrouver la racine du projet, les données préparées et .venv.")
+}
+
+racine_projet <- repertoires_possibles[which(racines_valides)[1]]
+python_venv <- file.path(racine_projet, chemin_python)
+
+Sys.setenv(
+  RETICULATE_PYTHON = normalizePath(python_venv, winslash = "/"),
+  PROJET_RACINE = racine_projet
+)
+
+library(reticulate)
+reticulate::use_python(python_venv, required = TRUE)
+```
+
+\newpage
+
+# Objectif
+
+La comparaison initiale avec TF-IDF a montré que la classe neutre est la plus difficile à reconnaître. Elle est également minoritaire dans le jeu d'entraînement.
+
+Cette expérience étudie l'effet de la pondération `class_weight="balanced"` sur les deux meilleurs modèles classiques de la comparaison initiale : la régression logistique et `LinearSVC`.
+
+L'objectif est de mesurer si la pondération améliore la reconnaissance des avis neutres, en observant également son effet sur les classes négative et positive.
+
+# Protocole expérimental
+
+Le protocole reprend celui de `Comparaison_modeles_TFIDF` :
+
+- mêmes fichiers `train.csv` et `validation.csv` .
+- même texte (`review_clean`) et même cible (`sentiment`) .
+- même vectorisation TF-IDF avec unigrammes et bigrammes .
+- mêmes paramètres de modèles .
+- seule la valeur de `class_weight` change pour chaque modèle .
+- aucun suréchantillonnage ni sous-échantillonnage .
+- le jeu de test n'est pas utilisé.
+
+Les versions sans pondération sont réentraînées dans les mêmes conditions que les versions pondérées. Cela permet de comparer les quatre configurations dans une même exécution et de vérifier la reproduction des résultats de référence.
+
+# 1. Données et vectorisation TF-IDF
+
+```{python donnees}
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sklearn.base import clone
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    f1_score,
+    precision_recall_fscore_support,
+    precision_score,
+    recall_score,
+)
+from sklearn.svm import LinearSVC
+from sklearn.utils.class_weight import compute_class_weight
+
+RACINE = Path(os.environ["PROJET_RACINE"])
+DOSSIER_DONNEES = RACINE / "results" / "sentiment"
+
+train = pd.read_csv(
+    DOSSIER_DONNEES / "train.csv",
+    encoding="utf-8-sig",
+    keep_default_na=False
+)
+validation = pd.read_csv(
+    DOSSIER_DONNEES / "validation.csv",
+    encoding="utf-8-sig",
+    keep_default_na=False
+)
+
+COL_TEXTE = "review_clean"
+COL_CIBLE = "sentiment"
+GRAINE = 42
+CLASSES = ["négatif", "neutre", "positif"]
+CLASSE_NEUTRE = "neutre"
+
+y_train = train[COL_CIBLE]
+y_validation = validation[COL_CIBLE]
+
+assert COL_TEXTE in train.columns and COL_TEXTE in validation.columns
+assert COL_CIBLE in train.columns and COL_CIBLE in validation.columns
+assert set(y_train.unique()) == set(CLASSES), "Les classes de train ne correspondent pas aux classes attendues."
+assert set(y_validation.unique()) == set(CLASSES), "Les classes de validation ne correspondent pas aux classes attendues."
+
+print("Nombre d'avis (train) :", len(train))
+print("Nombre d'avis (validation) :", len(validation))
+print("\nRépartition des classes dans train :")
+print(
+    pd.DataFrame({
+        "effectif": y_train.value_counts().reindex(CLASSES),
+        "proportion (%)": (
+            100 * y_train.value_counts(normalize=True).reindex(CLASSES)
+        )
+    }).round(2).to_string()
+)
+
+# Même représentation TF-IDF que dans la comparaison initiale.
+vectoriseur = TfidfVectorizer(ngram_range=(1, 2))
+
+X_texte_train = train[COL_TEXTE].astype(str)
+X_texte_validation = validation[COL_TEXTE].astype(str)
+
+# Même vectorisation pour les quatre configurations.
+# Les temps sont mesurés cinq fois et on conserve la médiane.
+NB_REPETITIONS = 5
+temps_tfidf_train_mesures = []
+
+for _ in range(NB_REPETITIONS):
+    vectoriseur_test = TfidfVectorizer(ngram_range=(1, 2))
+    debut = time.perf_counter()
+    X_train = vectoriseur_test.fit_transform(X_texte_train)
+    temps_tfidf_train_mesures.append(time.perf_counter() - debut)
+    vectoriseur = vectoriseur_test
+
+temps_tfidf_train = float(np.median(temps_tfidf_train_mesures))
+
+temps_tfidf_validation_mesures = []
+for _ in range(NB_REPETITIONS):
+    debut = time.perf_counter()
+    X_validation = vectoriseur.transform(X_texte_validation)
+    temps_tfidf_validation_mesures.append(time.perf_counter() - debut)
+
+temps_tfidf_validation = float(np.median(temps_tfidf_validation_mesures))
+
+print("\nMatrice TF-IDF (train) :", X_train.shape)
+print("Matrice TF-IDF (validation) :", X_validation.shape)
+```
+
+# 2. Poids des classes
+
+La pondération ne change pas le nombre d'avis dans les données. Elle change l'importance accordée aux erreurs commises sur chaque classe pendant l'apprentissage. Les poids `balanced` sont calculés à partir des effectifs du jeu d'entraînement uniquement. La formule utilisée par scikit-learn est :
+
+$$w_c = \frac{n}{K \times n_c}$$
+
+où \(n\) représente le nombre total d'avis d'entraînement, \(K\) le nombre de classes et \(n_c\) l'effectif de la classe \(c\).
+
+```{python poids}
+poids = compute_class_weight(
+    class_weight="balanced",
+    classes=np.array(CLASSES),
+    y=y_train
+)
+
+effectifs = y_train.value_counts().reindex(CLASSES)
+
+tableau_poids = pd.DataFrame(
+    {
+        "Effectif train": effectifs.astype(int),
+        "Proportion (%)": 100 * effectifs / len(y_train),
+        "Poids balanced": poids,
+    },
+    index=CLASSES
+)
+
+print(tableau_poids.round(4).to_string())
+```
+
+# 3. Modèles et entraînement
+
+Les paramètres reprennent ceux de la comparaison initiale. Pour chaque algorithme, seule la pondération change :
+
+- Régression logistique : `max_iter=1000`, `random_state=42`.
+- `LinearSVC` : `C=1.0`, `dual=True`, `max_iter=10000`, `random_state=42`.
+
+Les durées d'entraînement et de prédiction sont mesurées cinq fois. La médiane est conservée afin de limiter l'influence d'une mesure ponctuellement atypique. Les temps sont à comparer à l'intérieur de cette expérience, et non directement à ceux de l'ancien PDF.
+
+```{python modeles}
+modeles_initiaux = {
+    "Régression logistique": LogisticRegression(
+        class_weight=None,
+        max_iter=1000,
+        random_state=GRAINE
+    ),
+    "LinearSVC": LinearSVC(
+        C=1.0,
+        class_weight=None,
+        dual=True,
+        max_iter=10000,
+        random_state=GRAINE
+    ),
+}
+
+modeles = {}
+for nom, modele in modeles_initiaux.items():
+    modeles[f"{nom} - sans pondération"] = clone(modele)
+    modeles[f"{nom} - avec pondération"] = clone(modele).set_params(
+        class_weight="balanced"
+    )
+
+modeles_entraines = {}
+temps_modele = {}
+iterations_modele = {}
+
+for nom, modele_initial in modeles.items():
+    durees = []
+    modele_final = None
+
+    for _ in range(NB_REPETITIONS):
+        modele = clone(modele_initial)
+        debut = time.perf_counter()
+        _ = modele.fit(X_train, y_train)
+        durees.append(time.perf_counter() - debut)
+        modele_final = modele
+
+    modeles_entraines[nom] = modele_final
+    temps_modele[nom] = float(np.median(durees))
+
+    if hasattr(modele_final, "n_iter_"):
+        iterations_modele[nom] = int(np.max(modele_final.n_iter_))
+        if iterations_modele[nom] >= modele_final.max_iter:
+            print(f"Attention : {nom} a atteint max_iter.")
+
+print("Temps médians d'entraînement (secondes) :")
+print(pd.Series(temps_modele).round(4).to_string())
+print("\nNombre d'itérations :")
+print(pd.Series(iterations_modele).to_string())
+```
+
+# 4. Prédictions et métriques
+
+```{python predictions}
+predictions = {}
+temps_prediction = {}
+
+for nom, modele in modeles_entraines.items():
+    durees = []
+    for _ in range(NB_REPETITIONS):
+        debut = time.perf_counter()
+        prediction = modele.predict(X_validation)
+        durees.append(time.perf_counter() - debut)
+
+    predictions[nom] = prediction
+    temps_prediction[nom] = float(np.median(durees))
+
+resume = pd.DataFrame({
+    nom: {
+        "Accuracy": accuracy_score(y_validation, y_pred),
+        "Précision macro": precision_score(
+            y_validation, y_pred, labels=CLASSES,
+            average="macro", zero_division=0
+        ),
+        "Rappel macro": recall_score(
+            y_validation, y_pred, labels=CLASSES,
+            average="macro", zero_division=0
+        ),
+        "F1 macro": f1_score(
+            y_validation, y_pred, labels=CLASSES,
+            average="macro", zero_division=0
+        ),
+    }
+    for nom, y_pred in predictions.items()
+})
+
+print("Métriques globales sur validation :")
+print(resume.round(4).to_string())
+```
+
+## 4.1 Métriques par classe
+
+```{python metriques-classes}
+par_classe = {}
+
+for nom, y_pred in predictions.items():
+    precision, rappel, f1, support = precision_recall_fscore_support(
+        y_validation,
+        y_pred,
+        labels=CLASSES,
+        zero_division=0
+    )
+
+    par_classe[nom] = pd.DataFrame(
+        {
+            "Précision": precision,
+            "Rappel": rappel,
+            "F1": f1,
+            "Support": support,
+        },
+        index=CLASSES
+    )
+
+    print(f"\n{nom}")
+    print(par_classe[nom].round(4).to_string())
+```
+
+## 4.2 Vérification des résultats sans pondération
+
+Les F1 de référence sont ceux du PDF `Comparaison_modeles_TFIDF.pdf`. Cette vérification porte sur les versions sans pondération.
+
+```{python verification-reference}
+reference = pd.DataFrame(
+    {
+        "Régression logistique - sans pondération": [
+            0.6309, 0.8325, 0.2253, 0.8348
+        ],
+        "LinearSVC - sans pondération": [
+            0.6520, 0.8310, 0.2870, 0.8380
+        ],
+    },
+    index=["F1 macro", "F1 négatif", "F1 neutre", "F1 positif"]
+)
+
+noms_reference = list(reference.columns)
+
+recalcul = pd.DataFrame({
+    nom: [
+        resume.loc["F1 macro", nom],
+        par_classe[nom].loc["négatif", "F1"],
+        par_classe[nom].loc["neutre", "F1"],
+        par_classe[nom].loc["positif", "F1"],
+    ]
+    for nom in noms_reference
+}, index=reference.index)
+
+ecarts_reference = recalcul.round(4) - reference
+print("Écarts entre les résultats recalculés et les références :")
+print(ecarts_reference.round(4).to_string())
+
+reference_reproduite = bool((ecarts_reference.abs() < 0.00015).all().all())
+print("\nRéférences reproduites :", reference_reproduite)
+```
+
+Les versions sans pondération doivent retrouver les F1 de la comparaison initiale. Si ce n’est pas le cas, il faut vérifier les fichiers de données et l’environnement avant d’interpréter l’effet de la pondération.
+
+
+# 5. Matrices de confusion
+
+Les lignes correspondent aux classes réelles et les colonnes aux classes prédites.
+
+```{python matrices}
+noms_lignes = [f"Réel : {classe}" for classe in CLASSES]
+noms_colonnes = [f"Prédit : {classe}" for classe in CLASSES]
+matrices = {}
+
+for nom, y_pred in predictions.items():
+    matrice = confusion_matrix(y_validation, y_pred, labels=CLASSES)
+    matrices[nom] = matrice
+
+    print(f"\n{nom}")
+    print(pd.DataFrame(
+        matrice,
+        index=noms_lignes,
+        columns=noms_colonnes
+    ).to_string())
+```
+
+```{python matrices-graphique, fig.width=9, fig.height=8}
+import matplotlib.pyplot as plt
+from sklearn.metrics import ConfusionMatrixDisplay
+
+figure, axes = plt.subplots(2, 2, figsize=(9, 8))
+
+for axe, (nom, matrice) in zip(axes.flat, matrices.items()):
+    affichage = ConfusionMatrixDisplay(
+        confusion_matrix=matrice,
+        display_labels=CLASSES
+    )
+    affichage.plot(ax=axe, cmap="Blues", colorbar=False)
+    affichage.ax_.set_title(nom)
+    affichage.ax_.set_xlabel("Classe prédite")
+    affichage.ax_.set_ylabel("Classe réelle")
+
+figure.suptitle("Matrices de confusion - validation")
+plt.tight_layout()
+plt.show()
+```
+
+# 6. Comparaison avec et sans pondération
+
+Les résultats sont présentés dans deux tableaux pour faciliter la lecture. Le premier regroupe les métriques globales. Le second permet de comparer le F1 macro et le F1 de chaque classe.
+
+```{python comparaison}
+comparaison = resume.copy()
+
+for classe in CLASSES:
+    comparaison.loc[f"F1 {classe}"] = {
+        nom: tableau.loc[classe, "F1"]
+        for nom, tableau in par_classe.items()
+    }
+
+print("Métriques globales sur validation :")
+print(resume.T.round(4).to_string())
+
+lignes_f1 = ["F1 macro", "F1 négatif", "F1 neutre", "F1 positif"]
+tableau_f1 = comparaison.loc[lignes_f1].T
+print("\nF1 macro et F1 par classe :")
+print(tableau_f1.round(4).to_string())
+
+ecarts = pd.DataFrame({
+    nom: (
+        comparaison[f"{nom} - avec pondération"]
+        - comparaison[f"{nom} - sans pondération"]
+    )
+    for nom in modeles_initiaux
+})
+
+print("\nÉcarts sur les métriques globales :")
+print(ecarts.loc[["Accuracy", "Précision macro", "Rappel macro", "F1 macro"]].T.round(4).to_string())
+print("\nÉcarts sur le F1 de chaque classe :")
+print(ecarts.loc[["F1 négatif", "F1 neutre", "F1 positif"]].T.round(4).to_string())
+```
+
+```{python graphique-f1, fig.width=9, fig.height=5}
+import matplotlib.pyplot as plt
+
+figure, axe = plt.subplots(figsize=(9, 5))
+tableau_f1.plot(kind="bar", ax=axe)
+axe.set_title("F1 macro et F1 par classe selon la configuration")
+axe.set_xlabel("Configuration")
+axe.set_ylabel("Score F1")
+axe.set_ylim(0, 1)
+axe.tick_params(axis="x", rotation=15)
+axe.legend(title="Métrique", loc="best")
+plt.tight_layout()
+plt.show()
+```
+
+## 6.1 Détail de la classe neutre
+
+```{python detail-neutre}
+detail_neutre = {}
+
+for nom, matrice in matrices.items():
+    indice = CLASSES.index(CLASSE_NEUTRE)
+    neutres_reels = int(matrice[indice, :].sum())
+    neutres_predits = int(matrice[:, indice].sum())
+    neutres_retrouves = int(matrice[indice, indice])
+
+    detail_neutre[nom] = {
+        "Avis neutres réels": neutres_reels,
+        "Prédictions neutres": neutres_predits,
+        "Neutres retrouvés": neutres_retrouves,
+        "Fausses prédictions neutres": neutres_predits - neutres_retrouves,
+        "Précision": par_classe[nom].loc[CLASSE_NEUTRE, "Précision"],
+        "Rappel": par_classe[nom].loc[CLASSE_NEUTRE, "Rappel"],
+        "F1": par_classe[nom].loc[CLASSE_NEUTRE, "F1"],
+    }
+
+detail_neutre = pd.DataFrame(detail_neutre).T
+colonnes_effectifs = [
+    "Avis neutres réels",
+    "Prédictions neutres",
+    "Neutres retrouvés",
+    "Fausses prédictions neutres",
+]
+colonnes_scores = ["Précision", "Rappel", "F1"]
+detail_neutre[colonnes_effectifs] = detail_neutre[colonnes_effectifs].astype(int)
+detail_neutre[colonnes_scores] = detail_neutre[colonnes_scores].astype(float).round(4)
+print("Effectifs de la classe neutre :")
+print(
+    detail_neutre[colonnes_effectifs]
+    .rename(columns={
+        "Avis neutres réels": "Avis réels",
+        "Prédictions neutres": "Prédits neutres",
+        "Neutres retrouvés": "Corrects",
+        "Fausses prédictions neutres": "Faux neutres",
+    })
+    .to_string()
+)
+print("\nMétriques de la classe neutre :")
+print(detail_neutre[colonnes_scores].to_string())
+```
+
+# 7. Temps d'entraînement et d'inférence
+
+Le temps d'entraînement total comprend l'ajustement TF-IDF sur train et l'entraînement du modèle. Le temps d'inférence total comprend la transformation TF-IDF de la validation et la prédiction.
+
+```{python temps}
+nb_avis = len(validation)
+temps = {}
+
+for nom in modeles_entraines:
+    total_entrainement = temps_tfidf_train + temps_modele[nom]
+    total_inference = temps_tfidf_validation + temps_prediction[nom]
+
+    temps[nom] = {
+        "TF-IDF fit_transform train (s)": temps_tfidf_train,
+        "Fit modèle (s)": temps_modele[nom],
+        "Entraînement total (s)": total_entrainement,
+        "TF-IDF transform validation (s)": temps_tfidf_validation,
+        "Predict validation (s)": temps_prediction[nom],
+        "Inférence totale (s)": total_inference,
+        "Inférence par avis (ms)": 1000 * total_inference / nb_avis,
+    }
+
+libelles_temps = {
+    "Régression logistique - sans pondération": "Logistique - sans",
+    "Régression logistique - avec pondération": "Logistique - pondérée",
+    "LinearSVC - sans pondération": "LinearSVC - sans",
+    "LinearSVC - avec pondération": "LinearSVC - pondéré",
+}
+temps = pd.DataFrame(temps).T.rename(index=libelles_temps)
+
+colonnes_entrainement = [
+    "TF-IDF fit_transform train (s)",
+    "Fit modèle (s)",
+    "Entraînement total (s)",
+]
+colonnes_inference = [
+    "TF-IDF transform validation (s)",
+    "Predict validation (s)",
+    "Inférence totale (s)",
+    "Inférence par avis (ms)",
+]
+
+print("Temps d'entraînement par configuration (secondes) :")
+print(
+    temps[colonnes_entrainement].T.rename(columns={
+        "Logistique - sans": "Logistique sans",
+        "Logistique - pondérée": "Logistique pondérée",
+        "LinearSVC - sans": "LinearSVC sans",
+        "LinearSVC - pondéré": "LinearSVC pondéré",
+    }).rename(index={
+        "TF-IDF fit_transform train (s)": "TF-IDF fit",
+        "Fit modèle (s)": "Modèle fit",
+        "Entraînement total (s)": "Total",
+    }).round(4).to_string()
+)
+
+print("\nTemps d'inférence par configuration :")
+print(
+    temps[colonnes_inference].T.rename(columns={
+        "Logistique - sans": "Logistique sans",
+        "Logistique - pondérée": "Logistique pondérée",
+        "LinearSVC - sans": "LinearSVC sans",
+        "LinearSVC - pondéré": "LinearSVC pondéré",
+    }).rename(index={
+        "TF-IDF transform validation (s)": "TF-IDF transform (s)",
+        "Predict validation (s)": "Prédiction (s)",
+        "Inférence totale (s)": "Total (s)",
+        "Inférence par avis (ms)": "Par avis (ms)",
+    }).round(4).to_string()
+)
+print(f"\nInférence calculée sur {nb_avis} avis de validation.")
+```
+
+# 8. Analyse des résultats
+
+## 8.1 Effet de la pondération sur la classe neutre
+
+La pondération améliore la reconnaissance de la classe neutre pour les deux modèles, mais l'effet est plus marqué pour la régression logistique.
+
+Pour la **régression logistique**, le F1 de la classe neutre passe de **0,2253 à 0,4054**, soit une hausse de **0,1801**. Le rappel passe de **0,1407 à 0,4524** : le modèle retrouve donc davantage d'avis neutres. En contrepartie, la précision diminue de **0,5652 à 0,3673**. La matrice de confusion montre que le nombre d'avis neutres correctement retrouvés passe de **65 à 209** sur les 462 avis neutres réels. Cependant, le nombre de fausses prédictions neutres augmente aussi, de **50 à 360**. La pondération permet donc de retrouver beaucoup plus d'avis neutres. En contrepartie, le modèle prédit aussi la classe neutre pour davantage d'avis qui sont en réalité négatifs ou positifs.
+
+Pour **LinearSVC**, le F1 neutre passe de **0,2870 à 0,3425**, soit une hausse de **0,0555**. Le rappel augmente de **0,2035 à 0,2965**, tandis que la précision diminue de **0,4870 à 0,4053**. Le nombre d'avis neutres correctement retrouvés passe de **94 à 137**. En parallèle, les fausses prédictions neutres passent de **99 à 201**. L'effet est donc dans le même sens que pour la régression logistique, mais il est moins important.
+
+La pondération aide bien les deux modèles à mieux repérer la classe neutre. La régression logistique pondérée obtient le meilleur F1 neutre des quatre configurations, mais cette amélioration s'accompagne d'une hausse importante des fausses prédictions neutres.
+
+## 8.2 Effet sur les classes négative et positive
+
+Pour la **régression logistique**, le F1 de la classe négative reste presque stable : il passe de **0,8325 à 0,8292**. En revanche, le F1 de la classe positive diminue de **0,8348 à 0,8076**. La baisse concerne donc surtout la classe positive.
+
+Pour **LinearSVC**, le F1 négatif augmente légèrement, de **0,8310 à 0,8355**, tandis que le F1 positif diminue légèrement, de **0,8380 à 0,8303**. Les variations restent plus limitées que celles observées pour la régression logistique.
+
+La pondération ne dégrade donc pas toutes les classes de la même manière. Pour les deux modèles, elle favorise davantage la reconnaissance des avis neutres. Cette évolution se fait au prix d'une baisse du F1 positif, plus marquée avec la régression logistique. Avec LinearSVC, le F1 négatif progresse légèrement et le F1 positif recule peu.
+
+## 8.3 Comparaison globale
+
+La **régression logistique avec pondération** obtient le meilleur F1 macro parmi les quatre configurations, avec **0,6808**. Elle dépasse la régression logistique sans pondération (**0,6309**) de **0,0499**. Pour LinearSVC, le F1 macro passe de **0,6520 à 0,6694**, soit une hausse de **0,0174**.
+
+La pondération améliore donc le F1 macro des deux modèles, avec un gain plus important pour la régression logistique. Elle augmente également le rappel macro : de **0,6366 à 0,6867** pour la régression logistique et de **0,6505 à 0,6664** pour LinearSVC. En revanche, la précision macro et l'accuracy diminuent dans les deux cas. Il faut donc lire ces résultats comme un compromis : les modèles retrouvent davantage d'avis neutres, mais ils font aussi plus de fausses prédictions dans cette classe.
+
+À ce stade, la régression logistique pondérée est la meilleure configuration classique selon le F1 macro sur ce jeu de validation. LinearSVC pondéré progresse également, mais son gain est plus faible. La classe neutre reste toutefois difficile à reconnaître : même avec la meilleure configuration, son F1 atteint seulement **0,4054**. La pondération améliore donc les résultats, mais ne règle pas entièrement le problème.
+
+## 8.4 Temps de calcul
+
+Les temps affichés dans les tableaux sont les médianes de cinq mesures. Ils peuvent changer légèrement d'une exécution à l'autre selon la charge de l'ordinateur et les ressources disponibles. Il faut donc surtout regarder les ordres de grandeur, et éviter de considérer une petite différence comme un résultat définitif.
+
+La vectorisation TF-IDF est commune aux quatre configurations. La différence de temps d'entraînement entre les modèles vient donc principalement de l'étape `fit`. Pour l'inférence, le temps total comprend la transformation TF-IDF de la validation et la prédiction du modèle.
+
+```{python analyse-temps, echo=FALSE, results='asis'}
+for nom, libelle_sans, libelle_avec in [
+    (
+        "Régression logistique",
+        "Logistique - sans",
+        "Logistique - pondérée",
+    ),
+    (
+        "LinearSVC",
+        "LinearSVC - sans",
+        "LinearSVC - pondéré",
+    ),
+]:
+    fit_sans = float(temps.loc[libelle_sans, "Fit modèle (s)"])
+    fit_avec = float(temps.loc[libelle_avec, "Fit modèle (s)"])
+    total_sans = float(temps.loc[libelle_sans, "Entraînement total (s)"])
+    total_avec = float(temps.loc[libelle_avec, "Entraînement total (s)"])
+    inf_sans = float(temps.loc[libelle_sans, "Inférence totale (s)"])
+    inf_avec = float(temps.loc[libelle_avec, "Inférence totale (s)"])
+    ms_sans = float(temps.loc[libelle_sans, "Inférence par avis (ms)"])
+    ms_avec = float(temps.loc[libelle_avec, "Inférence par avis (ms)"])
+
+    print(
+        f"- **{nom}** : le temps médian d'entraînement du modèle passe de "
+        f"{fit_sans:.4f} s à {fit_avec:.4f} s. En comptant aussi le TF-IDF, "
+        f"le temps total passe de {total_sans:.4f} s à {total_avec:.4f} s. "
+        f"Le temps total d'inférence passe de {inf_sans:.4f} s à "
+        f"{inf_avec:.4f} s, soit {ms_sans:.4f} ms à {ms_avec:.4f} ms par avis."
+    )
+
+print(
+    "\nCes mesures décrivent cette exécution sur cette machine. Une petite "
+    "différence de temps d'inférence ne suffit pas à conclure qu'un modèle est "
+    "réellement plus rapide qu'un autre."
+)
+```
+
+Le temps par avis correspond ici au temps moyen obtenu en traitant les 3 315 avis de validation en une fois. Ce n'est pas une mesure de la latence d'une requête individuelle.
+
+# 9. Conclusion
+
+Cette expérience montre que la pondération des classes avec `class_weight="balanced"` améliore le F1 macro des deux modèles classiques étudiés. L'amélioration est plus importante pour la régression logistique, dont le F1 macro passe de **0,6309 à 0,6808**. Pour LinearSVC, il passe de **0,6520 à 0,6694**.
+
+La pondération améliore surtout la reconnaissance de la classe neutre. Le gain est particulièrement visible pour la régression logistique : son F1 neutre passe de **0,2253 à 0,4054**. Mais cette progression s'accompagne d'une baisse de précision pour la classe neutre et d'une augmentation des fausses prédictions neutres. Le F1 positif diminue également, surtout pour la régression logistique. Le compromis est donc intéressant si l'objectif est de mieux reconnaître les avis neutres, mais il ne constitue pas une amélioration uniforme de toutes les classes.
+
+Parmi les quatre configurations testées, la **régression logistique avec pondération** est retenue comme meilleure référence classique provisoire selon le F1 macro. LinearSVC avec pondération progresse aussi, mais reste en dessous. Cette conclusion concerne uniquement le jeu de validation et les paramètres testés. Les hyperparamètres n'ont pas été réoptimisés après l'ajout de la pondération. Le jeu de test n'a pas été utilisé et reste réservé à l'évaluation finale.
